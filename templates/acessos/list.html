@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% block title %}Acessos RFID — luizFabiano{% endblock %}
+{% block page_title %}🪪 Acessos por Crachá{% endblock %}
+{% block topbar_actions %}<a href="/acessos" class="btn btn-ghost btn-sm">🔄 Atualizar</a>{% endblock %}
+{% block content %}
+
+<!-- Dispositivos -->
+<div class="card" style="margin-bottom:16px">
+  <div class="card-title">🔌 Dispositivos (ESP32)</div>
+  {% if disps %}
+  <table class="table">
+    <thead><tr><th>Dispositivo</th><th>Status</th><th>Trava</th><th>IP</th><th>Sinal Wi-Fi</th><th>Firmware</th><th>Último reinício</th><th>Último contato</th></tr></thead>
+    <tbody>
+    {% for d in disps %}
+    <tr>
+      <td><strong style="color:var(--primary)">{{ d.id }}</strong></td>
+      <td><span class="badge {{ 'badge-disponivel' if d.online else 'badge-atrasado' }}">{{ 'Online' if d.online else 'Offline' }}</span></td>
+      <td>{% if d.travada is none %}—{% elif d.travada %}🔒 Travada{% else %}🔓 Destravada{% endif %}</td>
+      <td style="font-family:monospace;font-size:12px">{{ d.ip or '—' }}</td>
+      <td style="font-size:12px">{{ (d.rssi|string + ' dBm') if d.rssi is not none else '—' }}</td>
+      <td style="font-size:12px">{{ d.firmware or '—' }}</td>
+      <td style="font-size:12px;color:var(--text2)">{{ d.motivo_reinicio or '—' }}</td>
+      <td style="font-size:12px;color:var(--text3)">{{ (d.ultimo_contato or '')[:19] }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty"><div class="empty-ico">📡</div><p>Nenhum ESP32 conectou ainda. Grave o firmware e confira Wi-Fi, IP do servidor e token.</p></div>
+  {% endif %}
+</div>
+
+<div style="display:grid;grid-template-columns:2fr 1fr;gap:16px;align-items:start">
+<!-- Leituras -->
+<div class="card">
+  <div class="card-title">🪪 Leituras de crachá (últimas 100)</div>
+  {% if acessos %}
+  <table class="table">
+    <thead><tr><th>Data/Hora</th><th>Crachá</th><th>Pessoa</th><th>Resultado</th><th>Ação</th><th>Dispositivo</th></tr></thead>
+    <tbody>
+    {% for a in acessos %}
+    <tr>
+      <td style="font-size:12px;color:var(--text3)">{{ a.criado_em[:19] }}{% if a.offline %} <span title="Registrado sem rede e enviado depois">📴</span>{% endif %}</td>
+      <td style="font-family:monospace;font-size:12px">{{ a.uid }}</td>
+      <td>{% if a.pessoa_id %}<a href="/pessoas/{{ a.pessoa_id }}" style="color:var(--text)">{{ a.pessoa_nome }}</a>{% else %}<span style="color:var(--text3)">Desconhecido</span>{% endif %}</td>
+      <td><span class="badge {{ 'badge-disponivel' if a.autorizado else 'badge-atrasado' }}" title="{{ a.motivo }}">{{ 'Liberado' if a.autorizado else 'Negado' }}</span></td>
+      <td style="font-size:12px">{{ a.acao or '—' }}</td>
+      <td style="font-size:12px;color:var(--text2)">{{ a.dispositivo_id or '—' }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty"><div class="empty-ico">🪪</div><p>Nenhuma leitura registrada</p></div>
+  {% endif %}
+</div>
+
+<div>
+  <!-- Crachás desconhecidos -->
+  <div class="card">
+    <div class="card-title">❓ Crachás sem dono</div>
+    {% if desconhecidos %}
+    <div style="font-size:12px;color:var(--text2);margin-bottom:8px">Copie o UID e cole no cadastro da pessoa (Editar → Crachá RFID).</div>
+    <table class="table">
+      <thead><tr><th>UID</th><th>Leituras</th><th>Última</th></tr></thead>
+      <tbody>
+      {% for u in desconhecidos %}
+      <tr>
+        <td style="font-family:monospace;font-size:12px;cursor:pointer" onclick="navigator.clipboard.writeText('{{ u.uid }}');showToast('📋','UID copiado')">{{ u.uid }}</td>
+        <td>{{ u.n }}</td>
+        <td style="font-size:11px;color:var(--text3)">{{ u.ultimo[5:16] }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="empty"><p>Nenhum</p></div>
+    {% endif %}
+  </div>
+
+  <!-- Eventos da trava -->
+  <div class="card">
+    <div class="card-title">🔒 Eventos da trava</div>
+    {% if portas %}
+    <table class="table">
+      <thead><tr><th>Data/Hora</th><th>Estado</th><th>Quem</th></tr></thead>
+      <tbody>
+      {% for e in portas %}
+      <tr>
+        <td style="font-size:11px;color:var(--text3)">{{ e.criado_em[5:19] }}{% if e.offline %} 📴{% endif %}</td>
+        <td>{{ '🔒' if e.estado in ('travada','fechada') else '🔓' }} {{ e.estado }}</td>
+        <td style="font-size:12px;color:var(--text2)">{{ e.pessoa_nome or e.uid or e.origem or '—' }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="empty"><p>Nenhum evento</p></div>
+    {% endif %}
+  </div>
+</div>
+</div>
+{% endblock %}

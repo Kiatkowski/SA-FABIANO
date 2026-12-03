@@ -74,8 +74,11 @@
   <div style="font-size:13px;color:var(--text2);line-height:1.8">
     <p style="margin-bottom:8px">Configure seu ESP32 para enviar POST para os endpoints:</p>
     <code style="display:block;background:var(--bg);padding:10px 14px;border-radius:8px;font-size:12px;color:var(--primary);margin-bottom:8px">
-POST /api/porta<br>
-{"token":"luizfabiano-hw-token","aberta":true/false}<br><br>
+POST /api/hw/cracha &nbsp; {"token":"...","dispositivo":"gaveta-01","uid":"AA:BB:CC:DD","travada":true}<br>
+POST /api/hw/porta &nbsp;&nbsp; {"token":"...","dispositivo":"gaveta-01","estado":"travada|destravada","uid":"..."}<br>
+POST /api/hw/heartbeat {"token":"...","dispositivo":"gaveta-01","travada":true,"rssi":-60}<br>
+POST /api/hw/autorizados {"token":"..."} → lista de UIDs liberados<br>
+POST /api/porta &nbsp;&nbsp;&nbsp;&nbsp; {"token":"...","aberta":true/false} (formato antigo)<br><br>
 POST /api/alarme_trigger<br>
 {"token":"luizfabiano-hw-token","motivo":"Sensor ativado"}
     </code>

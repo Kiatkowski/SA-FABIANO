@@ -87,7 +87,36 @@ def init_db():
         chave TEXT PRIMARY KEY, valor TEXT, descricao TEXT, atualizado_em TEXT);
     CREATE INDEX IF NOT EXISTS idx_emp_status ON emprestimos(status);
     CREATE INDEX IF NOT EXISTS idx_logs_tipo  ON logs(tipo);
+
+    -- ── HARDWARE (ESP32 + RC522 + trava) ──────────────────
+    CREATE TABLE IF NOT EXISTS dispositivos(
+        id TEXT PRIMARY KEY,              -- nome do ESP32 (ex.: gaveta-01)
+        ip TEXT, rssi INTEGER, firmware TEXT,
+        travada INTEGER, motivo_reinicio TEXT,
+        ultimo_contato TEXT, criado_em TEXT);
+    CREATE TABLE IF NOT EXISTS acessos_rfid(
+        id TEXT PRIMARY KEY, uid TEXT NOT NULL,
+        pessoa_id TEXT, dispositivo_id TEXT,
+        autorizado INTEGER NOT NULL,
+        acao TEXT,                        -- destravar | travar | negado
+        motivo TEXT, offline INTEGER DEFAULT 0,
+        ip TEXT, criado_em TEXT NOT NULL,
+        FOREIGN KEY(pessoa_id) REFERENCES pessoas(id));
+    CREATE TABLE IF NOT EXISTS eventos_porta(
+        id TEXT PRIMARY KEY, dispositivo_id TEXT,
+        estado TEXT NOT NULL,             -- travada | destravada | aberta | fechada
+        uid TEXT, pessoa_id TEXT, origem TEXT,
+        offline INTEGER DEFAULT 0, criado_em TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_acessos_data ON acessos_rfid(criado_em);
+    CREATE INDEX IF NOT EXISTS idx_porta_data   ON eventos_porta(criado_em);
     """)
+    db.commit()
+    # Migração: coluna do crachá na tabela pessoas (bancos antigos não têm)
+    cols=[r["name"] for r in db.execute("PRAGMA table_info(pessoas)").fetchall()]
+    if "rfid_uid" not in cols:
+        db.execute("ALTER TABLE pessoas ADD COLUMN rfid_uid TEXT")
+        db.commit()
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_pessoas_rfid ON pessoas(rfid_uid) WHERE rfid_uid IS NOT NULL")
     db.commit()
     if not db_one("SELECT id FROM admins WHERE email='admin@luizfabiano.com'"):
         db_exec("INSERT INTO admins VALUES(?,?,?,?,2,1,?)",
@@ -99,6 +128,7 @@ def init_db():
         ("facial_threshold","0.55","Limiar reconhecimento facial"),
         ("nome_lab","Laboratorio de Informatica","Nome do laboratorio"),
         ("permitir_autoatendimento","1","Retirada autonoma via QR"),
+        ("rfid_niveis_autorizados","professor,tecnico,admin","Niveis que destravam a trava pelo cracha (separados por virgula)"),
     ]:
         if not db_one("SELECT chave FROM configuracoes WHERE chave=?",(k,)):
             db_exec("INSERT INTO configuracoes VALUES(?,?,?,?)",(k,v,d,now_str()))
@@ -418,10 +448,15 @@ def pessoa_nova():
         if db_one("SELECT id FROM pessoas WHERE matricula=?",(mat,)):
             flash("Matrícula já cadastrada.","error"); return render_template("pessoas/form.html",pessoa=None)
         pid=new_id()
-        db_exec("""INSERT INTO pessoas VALUES(?,?,?,?,?,?,?,?,NULL,NULL,1,?,?)""",
+        uid=normalizar_uid(request.form.get("rfid_uid",""))
+        if uid and db_one("SELECT id FROM pessoas WHERE rfid_uid=?",(uid,)):
+            flash("Esse crachá já pertence a outra pessoa.","error"); return render_template("pessoas/form.html",pessoa=None)
+        db_exec("""INSERT INTO pessoas(id,nome,matricula,turma,curso,email,telefone,nivel_acesso,
+                                       ativo,criado_em,atualizado_em,rfid_uid)
+                   VALUES(?,?,?,?,?,?,?,?,1,?,?,?)""",
                 (pid,nome,mat,request.form.get("turma",""),request.form.get("curso",""),
                  request.form.get("email",""),request.form.get("telefone",""),
-                 request.form.get("nivel_acesso","aluno"),now_str(),now_str()))
+                 request.form.get("nivel_acesso","aluno"),now_str(),now_str(),uid or None))
         log("pessoa_cadastrada",f"{nome} ({mat})",pid=pid,aid=session["admin_id"])
         flash(f"{nome} cadastrado! Agora capture o rosto. ✅","success")
         return redirect(url_for("pessoa_facial",pid=pid))
@@ -435,7 +470,8 @@ def pessoa_detalhe(pid):
     hist=db_all("""SELECT e.*,n.patrimonio,n.marca,n.modelo FROM emprestimos e
                    JOIN notebooks n ON e.notebook_id=n.id WHERE e.pessoa_id=?
                    ORDER BY e.retirada_em DESC LIMIT 15""",(pid,))
-    return render_template("pessoas/detalhe.html",pessoa=p,historico=hist)
+    acessos=db_all("SELECT * FROM acessos_rfid WHERE pessoa_id=? ORDER BY criado_em DESC LIMIT 15",(pid,))
+    return render_template("pessoas/detalhe.html",pessoa=p,historico=hist,acessos=acessos)
 
 @app.route("/pessoas/<pid>/editar",methods=["GET","POST"])
 @login_required
@@ -443,10 +479,15 @@ def pessoa_editar(pid):
     p=db_one("SELECT * FROM pessoas WHERE id=?",(pid,))
     if not p: abort(404)
     if request.method=="POST":
-        db_exec("UPDATE pessoas SET nome=?,turma=?,curso=?,email=?,telefone=?,nivel_acesso=?,atualizado_em=? WHERE id=?",
+        uid=normalizar_uid(request.form.get("rfid_uid",""))
+        if uid and db_one("SELECT id FROM pessoas WHERE rfid_uid=? AND id<>?",(uid,pid)):
+            flash("Esse crachá já pertence a outra pessoa.","error"); return render_template("pessoas/form.html",pessoa=p)
+        db_exec("UPDATE pessoas SET nome=?,turma=?,curso=?,email=?,telefone=?,nivel_acesso=?,rfid_uid=?,atualizado_em=? WHERE id=?",
                 (request.form.get("nome",""),request.form.get("turma",""),request.form.get("curso",""),
                  request.form.get("email",""),request.form.get("telefone",""),
-                 request.form.get("nivel_acesso","aluno"),now_str(),pid))
+                 request.form.get("nivel_acesso","aluno"),uid or None,now_str(),pid))
+        if (p.get("rfid_uid") or "")!=uid:
+            log("cracha_vinculado",f"Crachá {uid or '(removido)'} → {p['nome']}",pid=pid,aid=session["admin_id"])
         flash("Dados atualizados! ✅","success"); return redirect(url_for("pessoa_detalhe",pid=pid))
     return render_template("pessoas/form.html",pessoa=p)
 
@@ -696,18 +737,167 @@ def api_cadastrar_facial():
         return jsonify({"ok":True,"msg":f"✅ Rosto de {p['nome']} cadastrado!"})
     except Exception as e: return jsonify({"ok":False,"msg":str(e)[:80]})
 
+# ══════════════════════════════════════════════════════════
+# HARDWARE — ESP32 + RC522 + trava (tudo é gravado no banco)
+# ══════════════════════════════════════════════════════════
+HW_TOKEN=os.environ.get("HARDWARE_TOKEN","luizfabiano-hw-token")
+ESTADOS_PORTA=("travada","destravada","aberta","fechada")
+
+def normalizar_uid(uid):
+    """'aa bb cc dd' / 'AABBCCDD' / 'aa:bb:cc:dd' -> 'AA:BB:CC:DD'"""
+    h="".join(c for c in (uid or "").upper() if c in "0123456789ABCDEF")
+    if len(h)<8 or len(h)%2: return ""
+    return ":".join(h[i:i+2] for i in range(0,len(h),2))
+
+def hw_auth():
+    data=request.get_json(silent=True) or {}
+    tok=request.headers.get("X-Device-Token") or data.get("token","")
+    return data if hmac.compare_digest(str(tok),HW_TOKEN) else None
+
+def hw_quando(data):
+    """Eventos guardados offline chegam com 'atraso_s' (segundos atrás)."""
+    try: atraso=max(0,int(data.get("atraso_s",0)))
+    except: atraso=0
+    return (datetime.now()-timedelta(seconds=atraso)).strftime("%Y-%m-%d %H:%M:%S"),(1 if atraso>0 else 0)
+
+def hw_tocar_dispositivo(did,travada=None):
+    if not did: return
+    if db_one("SELECT id FROM dispositivos WHERE id=?",(did,)):
+        if travada is None: db_exec("UPDATE dispositivos SET ip=?,ultimo_contato=? WHERE id=?",(request.remote_addr,now_str(),did))
+        else: db_exec("UPDATE dispositivos SET ip=?,travada=?,ultimo_contato=? WHERE id=?",(request.remote_addr,int(travada),now_str(),did))
+    else:
+        db_exec("INSERT INTO dispositivos(id,ip,travada,ultimo_contato,criado_em) VALUES(?,?,?,?,?)",
+                (did,request.remote_addr,None if travada is None else int(travada),now_str(),now_str()))
+
+def niveis_rfid():
+    cfg=db_one("SELECT valor FROM configuracoes WHERE chave='rfid_niveis_autorizados'")
+    return [n.strip() for n in (cfg["valor"] if cfg else "professor,tecnico,admin").split(",") if n.strip()]
+
+def avaliar_cracha(uid):
+    """-> (pessoa|None, autorizado:bool, motivo:str)"""
+    p=db_one("SELECT * FROM pessoas WHERE rfid_uid=?",(uid,))
+    if not p: return None,False,"cracha_desconhecido"
+    if not p["ativo"]: return p,False,"pessoa_inativa"
+    if p["nivel_acesso"] not in niveis_rfid(): return p,False,f"nivel_{p['nivel_acesso']}_sem_permissao"
+    return p,True,"ok"
+
+def registrar_porta(estado,did=None,uid=None,pid=None,origem="esp32",quando=None,offline=0):
+    quando=quando or now_str()
+    db_exec("INSERT INTO eventos_porta VALUES(?,?,?,?,?,?,?,?)",
+            (new_id(),did,estado,uid,pid,origem,offline,quando))
+    aberta=estado in ("destravada","aberta")
+    if not offline: app.config["PORTA_ABERTA"]=aberta
+    if aberta and app.config["ALARME_ATIVO"]:
+        emp=db_one("SELECT COUNT(*) as c FROM emprestimos WHERE status='ativo'")["c"]
+        alerta("porta_alarme",f"Porta {estado} com alarme ativo ({emp} empréstimos ativos)",pid=pid)
+    log(f"porta_{estado}",f"Porta {estado} ({did or origem})",pid=pid,extra={"uid":uid,"offline":offline})
+
+@app.route("/api/hw/cracha",methods=["POST"])
+def api_hw_cracha():
+    """ESP32 leu um crachá. Corpo: {uid, dispositivo, travada:bool, [atraso_s, autorizado_local, acao_local]}"""
+    data=hw_auth()
+    if data is None: return jsonify({"ok":False,"msg":"token inválido"}),401
+    uid=normalizar_uid(data.get("uid","")); did=data.get("dispositivo","esp32")
+    if not uid: return jsonify({"ok":False,"msg":"uid inválido"}),400
+    quando,offline=hw_quando(data)
+    p,ok,motivo=avaliar_cracha(uid)
+    if offline:
+        # Evento que aconteceu sem rede: grava o que o ESP32 decidiu na hora
+        ok=bool(data.get("autorizado_local",False)); acao=data.get("acao_local") or ("negado" if not ok else None)
+        motivo=f"offline:{motivo}"
+    else:
+        travada=bool(data.get("travada",True))
+        acao=("destravar" if travada else "travar") if ok else "negado"
+        hw_tocar_dispositivo(did)
+    db_exec("INSERT INTO acessos_rfid VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (new_id(),uid,p["id"] if p else None,did,int(ok),acao,motivo,offline,request.remote_addr,quando))
+    nome=p["nome"] if p else None
+    if not ok and not offline:
+        log("cracha_negado",f"Crachá {uid} negado ({motivo})",pid=p["id"] if p else None)
+        if app.config["ALARME_ATIVO"] or motivo=="pessoa_inativa":
+            alerta("cracha_negado",f"Tentativa com crachá {uid} — {nome or 'desconhecido'} ({motivo})",pid=p["id"] if p else None)
+    return jsonify({"ok":True,"autorizado":ok,"acao":acao,"nome":nome or "","motivo":motivo})
+
+@app.route("/api/hw/porta",methods=["POST"])
+def api_hw_porta():
+    """ESP32 confirma o estado físico. Corpo: {estado, dispositivo, [uid, atraso_s]}"""
+    data=hw_auth()
+    if data is None: return jsonify({"ok":False,"msg":"token inválido"}),401
+    estado=data.get("estado","")
+    if estado not in ESTADOS_PORTA: return jsonify({"ok":False,"msg":"estado inválido"}),400
+    did=data.get("dispositivo","esp32"); uid=normalizar_uid(data.get("uid","")) or None
+    quando,offline=hw_quando(data)
+    p=db_one("SELECT id FROM pessoas WHERE rfid_uid=?",(uid,)) if uid else None
+    registrar_porta(estado,did,uid,p["id"] if p else None,"esp32",quando,offline)
+    if not offline and estado in ("travada","destravada"): hw_tocar_dispositivo(did,estado=="travada")
+    return jsonify({"ok":True,"alarme":app.config["ALARME_ATIVO"]})
+
+@app.route("/api/hw/heartbeat",methods=["POST"])
+def api_hw_heartbeat():
+    """Sinal de vida a cada 30 s. Corpo: {dispositivo, travada, rssi, firmware, [motivo_reinicio]}"""
+    data=hw_auth()
+    if data is None: return jsonify({"ok":False,"msg":"token inválido"}),401
+    did=data.get("dispositivo","esp32")
+    hw_tocar_dispositivo(did,data.get("travada"))
+    db_exec("UPDATE dispositivos SET rssi=?,firmware=? WHERE id=?",(data.get("rssi"),data.get("firmware"),did))
+    if data.get("motivo_reinicio"):
+        db_exec("UPDATE dispositivos SET motivo_reinicio=? WHERE id=?",(data["motivo_reinicio"],did))
+        log("dispositivo_iniciou",f"{did} reiniciou: {data['motivo_reinicio']}")
+        if "QUEDA" in data["motivo_reinicio"] or "ERRO" in data["motivo_reinicio"] or "watchdog" in data["motivo_reinicio"]:
+            alerta("dispositivo_reinicio",f"{did} reiniciou por: {data['motivo_reinicio']}")
+    app.config["PORTA_ABERTA"]=not bool(data.get("travada",True))
+    return jsonify({"ok":True,"alarme":app.config["ALARME_ATIVO"],"hora":now_str()})
+
+@app.route("/api/hw/autorizados",methods=["POST"])
+def api_hw_autorizados():
+    """Lista de UIDs liberados — o ESP32 guarda para funcionar se a rede cair."""
+    if hw_auth() is None: return jsonify({"ok":False,"msg":"token inválido"}),401
+    niv=niveis_rfid()
+    rows=db_all(f"SELECT rfid_uid FROM pessoas WHERE ativo=1 AND rfid_uid IS NOT NULL AND nivel_acesso IN ({','.join('?'*len(niv))})",niv) if niv else []
+    return jsonify({"ok":True,"uids":[r["rfid_uid"] for r in rows]})
+
+@app.route("/api/alarme_trigger",methods=["POST"])
+def api_alarme_trigger():
+    data=hw_auth()
+    if data is None: return jsonify({"ok":False,"msg":"token inválido"}),401
+    motivo=str(data.get("motivo","Sensor ativado"))[:200]
+    app.config["ALARME_ATIVO"]=True
+    alerta("alarme_hardware",motivo)
+    log("alarme_hardware",motivo)
+    return jsonify({"ok":True})
+
+# Compatibilidade com o formato antigo {"token":..,"aberta":true/false}
 @app.route("/api/porta",methods=["POST"])
 def api_porta():
-    data=request.json or {}
-    if data.get("token","")!=os.environ.get("HARDWARE_TOKEN","luizfabiano-hw-token"):
-        return jsonify({"ok":False}),401
-    app.config["PORTA_ABERTA"]=data.get("aberta",False)
-    if data.get("aberta"):
-        emp=db_one("SELECT COUNT(*) as c FROM emprestimos WHERE status='ativo'")["c"]
-        if emp>0 and app.config["ALARME_ATIVO"]:
-            alerta("porta_alarme",f"Porta aberta com {emp} notebooks emprestados!")
-        log("porta_aberta","Sensor: porta aberta")
+    data=hw_auth()
+    if data is None: return jsonify({"ok":False}),401
+    registrar_porta("aberta" if data.get("aberta") else "fechada",data.get("dispositivo"),origem="api_porta")
     return jsonify({"ok":True,"alarme":app.config["ALARME_ATIVO"]})
+
+@app.route("/api/hw/ultimo_uid")
+@login_required
+def api_hw_ultimo_uid():
+    """Para o botão 'Ler crachá' do cadastro: último UID passado no leitor (últimos 60 s)."""
+    lim=(datetime.now()-timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
+    r=db_one("SELECT uid,pessoa_id,criado_em FROM acessos_rfid WHERE criado_em>=? AND offline=0 ORDER BY criado_em DESC LIMIT 1",(lim,))
+    if not r: return jsonify({"ok":False,"msg":"Nenhum crachá lido no último minuto. Passe o crachá no leitor."})
+    dono=db_one("SELECT nome FROM pessoas WHERE id=?",(r["pessoa_id"],)) if r["pessoa_id"] else None
+    return jsonify({"ok":True,"uid":r["uid"],"dono":dono["nome"] if dono else None,"em":r["criado_em"]})
+
+# ── Página de acessos ──────────────────────────────────────
+@app.route("/acessos")
+@login_required
+def acessos_view():
+    acessos=db_all("""SELECT a.*,p.nome pessoa_nome,p.matricula FROM acessos_rfid a
+                      LEFT JOIN pessoas p ON a.pessoa_id=p.id ORDER BY a.criado_em DESC LIMIT 100""")
+    portas=db_all("""SELECT e.*,p.nome pessoa_nome FROM eventos_porta e
+                     LEFT JOIN pessoas p ON e.pessoa_id=p.id ORDER BY e.criado_em DESC LIMIT 50""")
+    disps=db_all("SELECT * FROM dispositivos ORDER BY id")
+    lim=(datetime.now()-timedelta(seconds=90)).strftime("%Y-%m-%d %H:%M:%S")
+    for d in disps: d["online"]=(d["ultimo_contato"] or "")>=lim
+    desconhecidos=db_all("""SELECT uid,COUNT(*) n,MAX(criado_em) ultimo FROM acessos_rfid
+                            WHERE pessoa_id IS NULL GROUP BY uid ORDER BY ultimo DESC LIMIT 20""")
+    return render_template("acessos/list.html",acessos=acessos,portas=portas,disps=disps,desconhecidos=desconhecidos)
 
 @app.route("/api/stream_status")
 def stream_status():

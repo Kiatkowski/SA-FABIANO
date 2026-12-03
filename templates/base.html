@@ -188,6 +188,9 @@ a{color:inherit;text-decoration:none}
         <span class="sb-icon">🚨</span> Alarme & Alertas
         {% if alertas_abertos > 0 %}<span class="sb-badge">{{ alertas_abertos }}</span>{% endif %}
       </a>
+      <a href="/acessos" class="sb-item {% if '/acessos' in request.path %}active{% endif %}">
+        <span class="sb-icon">🪪</span> Acessos RFID
+      </a>
       <a href="/logs" class="sb-item {% if '/logs' in request.path %}active{% endif %}">
         <span class="sb-icon">📝</span> Logs
       </a>

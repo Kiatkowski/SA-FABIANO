@@ -39,6 +39,14 @@
         <label class="label">Telefone</label>
         <input class="input" name="telefone" value="{{ pessoa.telefone if pessoa else '' }}" placeholder="(47) 99999-0000">
       </div>
+      <div class="fg" style="grid-column:1/-1">
+        <label class="label">Crachá RFID (UID)</label>
+        <div class="flex gap8">
+          <input class="input" id="rfid_uid" name="rfid_uid" value="{{ pessoa.rfid_uid if pessoa and pessoa.rfid_uid else '' }}" placeholder="AA:BB:CC:DD" style="font-family:monospace">
+          <button type="button" class="btn btn-outline btn-sm" onclick="lerCracha()" style="white-space:nowrap">🪪 Ler crachá</button>
+        </div>
+        <div id="rfid-msg" style="font-size:12px;color:var(--text3);margin-top:4px">Passe o crachá no leitor do ESP32 e clique em "Ler crachá". Só Professor, Técnico e Admin destravam (ajustável em Administração).</div>
+      </div>
     </div>
     <div class="flex gap8">
       <button class="btn btn-primary" type="submit">{{ '💾 Salvar' if pessoa else '✅ Cadastrar' }}</button>
@@ -59,4 +67,19 @@
 </div>
 {% endif %}
 </div>
+{% endblock %}
+{% block extra_js %}
+<script>
+async function lerCracha() {
+  const msg = document.getElementById('rfid-msg');
+  msg.style.color = 'var(--text2)'; msg.textContent = '⏳ Buscando a última leitura...';
+  try {
+    const d = await (await fetch('/api/hw/ultimo_uid')).json();
+    if (!d.ok) { msg.style.color = 'var(--warn)'; msg.textContent = '⚠️ ' + d.msg; return; }
+    document.getElementById('rfid_uid').value = d.uid;
+    msg.style.color = d.dono ? 'var(--warn)' : 'var(--success)';
+    msg.textContent = d.dono ? `⚠️ ${d.uid} já pertence a ${d.dono}.` : `✅ Crachá ${d.uid} lido. Clique em Salvar.`;
+  } catch (e) { msg.style.color = 'var(--danger)'; msg.textContent = '❌ Erro de conexão.'; }
+}
+</script>
 {% endblock %}
