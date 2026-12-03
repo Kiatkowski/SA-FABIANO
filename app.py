@@ -23,12 +23,37 @@ os.makedirs(app.config["FACES_DIR"],  exist_ok=True)
 os.makedirs(app.config["QRCODES_DIR"],exist_ok=True)
 
 # ── DB ─────────────────────────────────────────────────────
+# Escolha do banco:  DB_TIPO = "mysql"  ou  "sqlite"
+# Pode trocar aqui ou pelas variáveis de ambiente (DB_TIPO, MYSQL_HOST, ...).
+DB_TIPO = os.environ.get("DB_TIPO", "mysql").lower()
+MYSQL_CONFIG = {
+    "host":     os.environ.get("MYSQL_HOST", "127.0.0.1"),
+    "port":     int(os.environ.get("MYSQL_PORT", "3306")),
+    "user":     os.environ.get("MYSQL_USER", "root"),
+    "password": os.environ.get("MYSQL_PASSWORD", "root"),
+    "database": os.environ.get("MYSQL_DATABASE", "luizfabiano"),
+}
+if DB_TIPO == "mysql":
+    try:
+        import pymysql, pymysql.cursors
+    except ImportError:
+        raise SystemExit("Falta o driver do MySQL. Rode:  pip install pymysql   "
+                         "(ou use DB_TIPO=sqlite)")
+
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(app.config["DATABASE"])
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA journal_mode=WAL")
-        g.db.execute("PRAGMA foreign_keys=ON")
+        if DB_TIPO == "mysql":
+            try:
+                g.db = pymysql.connect(**MYSQL_CONFIG, charset="utf8mb4",
+                                       cursorclass=pymysql.cursors.DictCursor, autocommit=False)
+            except pymysql.err.OperationalError as e:
+                raise SystemExit(f"Não conectou no MySQL ({e.args[-1]}). Confira se o MySQL está "
+                                 f"ligado, o usuário/senha em MYSQL_CONFIG e se rodou o schema_mysql.sql.")
+        else:
+            g.db = sqlite3.connect(app.config["DATABASE"])
+            g.db.row_factory = sqlite3.Row
+            g.db.execute("PRAGMA journal_mode=WAL")
+            g.db.execute("PRAGMA foreign_keys=ON")
     return g.db
 
 @app.teardown_appcontext
@@ -36,17 +61,49 @@ def close_db(e=None):
     db = g.pop("db",None)
     if db: db.close()
 
+def _sql(sql):
+    # O código usa "?" (padrão SQLite); o MySQL usa "%s".
+    return sql.replace("%","%%").replace("?","%s") if DB_TIPO=="mysql" else sql
+
+def _linha(r):
+    # MySQL devolve datas como datetime; o sistema trabalha com texto "AAAA-MM-DD HH:MM:SS".
+    if r is None: return None
+    d=dict(r)
+    for k,v in d.items():
+        if isinstance(v,datetime): d[k]=v.strftime("%Y-%m-%d %H:%M:%S")
+        elif isinstance(v,date):   d[k]=v.isoformat()
+    return d
+
+def _executar(sql,params):
+    db=get_db()
+    if DB_TIPO=="mysql":
+        cur=db.cursor(); cur.execute(_sql(sql),tuple(params)); return cur
+    return db.execute(sql,params)
+
 def db_exec(sql,params=()):
-    db=get_db(); db.execute(sql,params); db.commit()
+    db=get_db()
+    try:
+        _executar(sql,params); db.commit()
+    except Exception:
+        db.rollback(); raise
 def db_one(sql,params=()):
-    r=get_db().execute(sql,params).fetchone(); return dict(r) if r else None
+    return _linha(_executar(sql,params).fetchone())
 def db_all(sql,params=()):
-    return [dict(r) for r in get_db().execute(sql,params).fetchall()]
+    return [_linha(r) for r in _executar(sql,params).fetchall()]
 def new_id():   return str(uuid.uuid4())
 def now_str():  return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 def today_str():return date.today().isoformat()
 
 def init_db():
+    if DB_TIPO=="mysql":
+        # No MySQL as tabelas são criadas pelo schema_mysql.sql
+        faltando=[t for t in ("admins","pessoas","notebooks","emprestimos","logs","alertas",
+                              "configuracoes","dispositivos","acessos_rfid","eventos_porta")
+                  if not db_one("SELECT COUNT(*) c FROM information_schema.tables WHERE table_schema=? AND table_name=?",
+                                (MYSQL_CONFIG["database"],t))["c"]]
+        if faltando:
+            raise SystemExit(f"Tabelas faltando no MySQL: {', '.join(faltando)}. Rode o schema_mysql.sql primeiro.")
+        _dados_iniciais(); return
     db=get_db()
     db.executescript("""
     CREATE TABLE IF NOT EXISTS admins(
@@ -118,6 +175,9 @@ def init_db():
         db.commit()
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_pessoas_rfid ON pessoas(rfid_uid) WHERE rfid_uid IS NOT NULL")
     db.commit()
+    _dados_iniciais()
+
+def _dados_iniciais():
     if not db_one("SELECT id FROM admins WHERE email='admin@luizfabiano.com'"):
         db_exec("INSERT INTO admins VALUES(?,?,?,?,2,1,?)",
                 (new_id(),"Admin LuizFabiano","admin@luizfabiano.com",_hash_pw("admin123456"),now_str()))
@@ -933,5 +993,6 @@ if __name__=="__main__":
     print("  Admin:  admin@luizfabiano.com / admin123456")
     print("  Totem:  http://localhost:5000/totem")
     print("  Painel: http://localhost:5000/dashboard")
+    print(f"  Banco:  {'MySQL '+MYSQL_CONFIG['host']+'/'+MYSQL_CONFIG['database'] if DB_TIPO=='mysql' else 'SQLite '+app.config['DATABASE']}")
     print("="*55)
     app.run(debug=True,host="0.0.0.0",port=5000,threaded=True)
